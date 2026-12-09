@@ -1,8 +1,10 @@
 package mapper
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
+	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
@@ -224,7 +227,7 @@ func TestBuildFromChangeFiltersPeerPatchesByVisibility(t *testing.T) {
 		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
 		DERP: types.DERPConfig{
 			DERPMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{999: {RegionID: 999}},
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
 			},
 		},
 		Tuning: types.Tuning{
@@ -310,7 +313,7 @@ func TestBuildFromChangeFiltersUserProfilesByVisibility(t *testing.T) {
 		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
 		DERP: types.DERPConfig{
 			DERPMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{999: {RegionID: 999}},
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
 			},
 		},
 		Tuning: types.Tuning{
@@ -381,7 +384,7 @@ func TestBuildFromChangeVisibilityMatchesFullMap(t *testing.T) {
 		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
 		DERP: types.DERPConfig{
 			DERPMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{999: {RegionID: 999}},
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
 			},
 		},
 		Tuning: types.Tuning{
@@ -537,8 +540,8 @@ func TestBuildFromChangeVisibilityMatchesFullMap(t *testing.T) {
 	}
 }
 
-// TestFullMapResponseSurvivesPeerWithInvalidName proves a single node with an
-// FQDN-invalid GivenName must not break map generation for its peers.
+// TestFullMapResponseSurvivesPeerWithInvalidData proves a single node with
+// stored data that cannot be sent must not break map generation for its peers.
 //
 // A node whose stored GivenName is empty (ErrNodeHasNoGivenName) or yields an
 // FQDN longer than MaxHostnameLength (ErrHostnameTooLong) makes GetFQDN, and
@@ -550,13 +553,32 @@ func TestBuildFromChangeVisibilityMatchesFullMap(t *testing.T) {
 // verbatim (NewNodeStore reads db.ListNodes() without re-sanitising names), so
 // the bad peer persists across restart. The build for an unaffected viewer
 // must succeed: the bad peer is dropped, valid peers and self survive.
-func TestFullMapResponseSurvivesPeerWithInvalidName(t *testing.T) {
+//
+// A key expiry outside the years [0,9999] in UTC is the same class, caught
+// later: TailNode sends it in UTC and json.Marshal refuses it.
+func TestFullMapResponseSurvivesPeerWithInvalidData(t *testing.T) {
+	// Each expiry is in range in its own zone and out of range in UTC.
+	west := time.FixedZone("", -(23*60+59)*60)
+	east := time.FixedZone("", (23*60+59)*60)
+
 	for _, tt := range []struct {
-		name    string
-		badName string
+		name   string
+		column string
+		value  any
 	}{
-		{"empty given name", ""},
-		{"over-long fqdn", strings.Repeat("a", types.MaxHostnameLength+1)},
+		{"empty given name", "given_name", ""},
+		{
+			"over-long fqdn", "given_name",
+			strings.Repeat("a", types.MaxHostnameLength+1),
+		},
+		{
+			"expiry after year 9999", "expiry",
+			time.Date(9999, time.December, 31, 23, 59, 59, 0, west),
+		},
+		{
+			"expiry before year 0", "expiry",
+			time.Date(0, time.January, 1, 0, 0, 0, 0, east),
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tmp := t.TempDir()
@@ -574,7 +596,7 @@ func TestFullMapResponseSurvivesPeerWithInvalidName(t *testing.T) {
 				Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
 				DERP: types.DERPConfig{
 					DERPMap: &tailcfg.DERPMap{
-						Regions: map[int]*tailcfg.DERPRegion{999: {RegionID: 999}},
+						Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
 					},
 				},
 				Tuning: types.Tuning{
@@ -588,14 +610,14 @@ func TestFullMapResponseSurvivesPeerWithInvalidName(t *testing.T) {
 
 			user := database.CreateUserForTest("u1")
 			n1 := database.CreateRegisteredNodeForTest(user, "n1")     // viewer, valid
-			bad := database.CreateRegisteredNodeForTest(user, "bad")   // peer, name corrupted below
+			bad := database.CreateRegisteredNodeForTest(user, "bad")   // peer, bad data
 			good := database.CreateRegisteredNodeForTest(user, "good") // peer, valid control
 
 			// Simulate a legacy/corrupt row that v29 loads verbatim.
 			require.NoError(t, database.DB.
 				Model(&types.Node{}).
 				Where("id = ?", bad.ID).
-				Update("given_name", tt.badName).Error)
+				Update(tt.column, tt.value).Error)
 			require.NoError(t, database.Close())
 
 			s, err := state.NewState(cfg)
@@ -610,18 +632,125 @@ func TestFullMapResponseSurvivesPeerWithInvalidName(t *testing.T) {
 			capVer := tailcfg.CurrentCapabilityVersion
 
 			resp, err := m.fullMapResponse(n1.ID, capVer)
-			require.NoError(t, err, "n1's map must build despite a peer with an invalid name")
+			require.NoError(t, err,
+				"n1's map must build despite a peer with invalid data")
 			require.NotNil(t, resp)
 			require.NotNil(t, resp.Node, "n1 must receive its own self node")
+
+			_, err = json.Marshal(resp)
+			require.NoError(t, err,
+				"n1's map must encode despite a peer with invalid data")
 
 			peers := map[tailcfg.NodeID]bool{}
 			for _, p := range resp.Peers {
 				peers[p.ID] = true
 			}
 
-			assert.False(t, peers[bad.ID.NodeID()], "the peer with an invalid name must be dropped")
+			assert.False(t, peers[bad.ID.NodeID()],
+				"the peer with invalid data must be dropped")
 			assert.True(t, peers[good.ID.NodeID()], "valid peers must remain in the map")
 		})
+	}
+}
+
+// TestPeerCarriesOwnCapabilityVersion proves each peer's [tailcfg.Node.Cap]
+// is that peer's own capability version, not the viewer's, as Tailscale
+// SaaS sends it (policy/v2/testdata/capver_results, a 1.86 client beside one at 152).
+// Clients gate per-peer features on it: a new client enables hybrid
+// WireGuard handshakes for any peer with Cap >= 152, so stamping the
+// viewer's version on an older peer makes the new client use a handshake
+// the peer never answers.
+func TestPeerCarriesOwnCapabilityVersion(t *testing.T) {
+	c, err := testcapture.Read(filepath.Join(
+		"..", "policy", "v2", "testdata", "capver_results", "capver-mixed-clients.hujson",
+	))
+	require.NoError(t, err)
+
+	// want[viewer][peer] is the Cap SaaS sent viewer for peer; own[peer]
+	// is then that peer's own version, the one its client reports.
+	want := map[string]map[string]tailcfg.CapabilityVersion{}
+	own := map[string]tailcfg.CapabilityVersion{}
+
+	for viewer, nc := range c.Captures {
+		want[viewer] = map[string]tailcfg.CapabilityVersion{}
+
+		for _, p := range nc.Netmap.Peers {
+			name, _, _ := strings.Cut(p.Name(), ".")
+			want[viewer][name] = p.Cap()
+			own[name] = p.Cap()
+		}
+	}
+
+	require.Len(t, own, 2)
+	require.NotEqual(t, own["old"], own["new"], "the capture must mix client versions")
+
+	tmp := t.TempDir()
+	p4 := netip.MustParsePrefix("100.64.0.0/10")
+	p6 := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	cfg := &types.Config{
+		Database: types.DatabaseConfig{
+			Type:   types.DatabaseSqlite,
+			Sqlite: types.SqliteConfig{Path: tmp + "/h.db"},
+		},
+		PrefixV4:     &p4,
+		PrefixV6:     &p6,
+		IPAllocation: types.IPAllocationStrategySequential,
+		BaseDomain:   "headscale.test",
+		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
+		DERP: types.DERPConfig{
+			DERPMap: &tailcfg.DERPMap{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
+			},
+		},
+		Tuning: types.Tuning{
+			NodeStoreBatchSize:    state.TestBatchSize,
+			NodeStoreBatchTimeout: state.TestBatchTimeout,
+		},
+	}
+
+	database, err := db.NewHeadscaleDatabase(cfg)
+	require.NoError(t, err)
+
+	user := database.CreateUserForTest("u1")
+	nodes := map[string]*types.Node{}
+
+	for _, name := range []string{"new", "old", "silent"} {
+		nodes[name] = database.CreateRegisteredNodeForTest(user, name)
+	}
+
+	require.NoError(t, database.Close())
+
+	s, err := state.NewState(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	_, err = s.SetPolicy([]byte(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`))
+	require.NoError(t, err)
+
+	for _, name := range []string{"old", "new"} {
+		n := nodes[name]
+
+		ch, err := s.UpdateNodeFromMapRequest(n.ID, tailcfg.MapRequest{Version: own[name], NodeKey: n.NodeKey})
+		require.NoError(t, err)
+		assert.Equal(t, change.NodeAdded(n.ID), ch, "%s: a new capability version must reach peers", name)
+	}
+
+	m := &mapper{state: s, cfg: cfg}
+
+	for viewer, wantPeers := range want {
+		resp, err := m.fullMapResponse(nodes[viewer].ID, own[viewer])
+		require.NoError(t, err)
+
+		got := map[string]tailcfg.CapabilityVersion{}
+
+		for _, p := range resp.Peers {
+			name, _, _ := strings.Cut(p.Name, ".")
+			got[name] = p.Cap
+		}
+
+		// A node that never sent a MapRequest reports 0: no hybrid.
+		wantPeers["silent"] = 0
+		assert.Equal(t, wantPeers, got, "%s's peers (want SaaS)", viewer)
 	}
 }
 
@@ -809,5 +938,89 @@ func TestNoSelfAsPeerDuringRealNodeChurn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGenerateMapResponseDebugOnlyOnFullMaps pins where [tailcfg.Debug] rides:
+// on every full map (the initial map and FullUpdate renders), so a client that
+// connects or reconnects is told to stop log uploads, and on nothing else. The
+// renders run through [generateMapResponse], the path the batcher uses, so a
+// branch that bypasses buildFromChange cannot silently drop or add it.
+func TestGenerateMapResponseDebugOnlyOnFullMaps(t *testing.T) {
+	tmp := t.TempDir()
+	p4 := netip.MustParsePrefix("100.64.0.0/10")
+	p6 := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	cfg := &types.Config{
+		Database: types.DatabaseConfig{
+			Type:   types.DatabaseSqlite,
+			Sqlite: types.SqliteConfig{Path: tmp + "/h.db"},
+		},
+		PrefixV4:     &p4,
+		PrefixV6:     &p6,
+		IPAllocation: types.IPAllocationStrategySequential,
+		BaseDomain:   "headscale.test",
+		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
+		DERP: types.DERPConfig{
+			DERPMap: &tailcfg.DERPMap{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
+			},
+		},
+		Tuning: types.Tuning{
+			NodeStoreBatchSize:    state.TestBatchSize,
+			NodeStoreBatchTimeout: state.TestBatchTimeout,
+		},
+	}
+
+	database, err := db.NewHeadscaleDatabase(cfg)
+	require.NoError(t, err)
+
+	user := database.CreateUserForTest("u1")
+	n1 := database.CreateRegisteredNodeForTest(user, "n1")
+	n2 := database.CreateRegisteredNodeForTest(user, "n2")
+	require.NoError(t, database.Close())
+
+	s, err := state.NewState(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	_, err = s.SetPolicy([]byte(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`))
+	require.NoError(t, err)
+
+	m := &mapper{state: s, cfg: cfg}
+
+	kinds := []struct {
+		name string
+		c    change.Change
+		full bool
+	}{
+		{"full_update", change.FullUpdate(), true},
+		{"full_self", change.FullSelf(n1.ID), true},
+		{"user_removed", change.UserRemoved(), true},
+		{"self_update", change.SelfUpdate(n1.ID), false},
+		{"self_node_added", change.NodeAdded(n1.ID), false},
+		{"policy_change", change.PolicyChange(), false},
+		{"derp_map", change.DERPMap(), false},
+		{"dns_config", change.DNSConfig(), false},
+		{"peer_added", change.NodeAdded(n2.ID), false},
+		{"peer_online", change.NodeOnline(n2.ID), false},
+	}
+
+	for _, logTail := range []bool{false, true} {
+		for _, k := range kinds {
+			t.Run(fmt.Sprintf("logtail=%t/%s", logTail, k.name), func(t *testing.T) {
+				cfg.LogTail.Enabled = logTail
+
+				resps, err := generateMapResponse(newMockNodeConnection(n1.ID), m, k.c)
+				require.NoError(t, err)
+				require.Len(t, resps, 1)
+
+				var want *tailcfg.Debug
+				if k.full && !logTail {
+					want = &tailcfg.Debug{DisableLogTail: true}
+				}
+
+				assert.Equal(t, want, resps[0].Debug)
+			})
+		}
 	}
 }

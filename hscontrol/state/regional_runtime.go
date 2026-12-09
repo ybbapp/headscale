@@ -93,7 +93,7 @@ func (s *State) derpCountry(regionID int) string {
 	if dm == nil {
 		return ""
 	}
-	region := dm.Regions[regionID]
+	region := dm.Regions[tailcfg.DERPRegionID(regionID)]
 	if region == nil {
 		return ""
 	}

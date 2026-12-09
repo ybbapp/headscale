@@ -1,6 +1,8 @@
 package mapper
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sort"
@@ -130,12 +132,9 @@ func (b *MapResponseBuilder) WithCollectServicesDisabled() *MapResponseBuilder {
 	return b
 }
 
-// WithDebugConfig adds debug configuration
-// It disables log tailing if the mapper's LogTail is not enabled.
+// WithDebugConfig sets [tailcfg.MapResponse.Debug] from [types.Config.TailcfgDebug].
 func (b *MapResponseBuilder) WithDebugConfig() *MapResponseBuilder {
-	b.resp.Debug = &tailcfg.Debug{
-		DisableLogTail: !b.mapper.cfg.LogTail.Enabled,
-	}
+	b.resp.Debug = b.mapper.cfg.TailcfgDebug()
 
 	return b
 }
@@ -150,16 +149,15 @@ func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
 
 	sshPolicy, err := b.mapper.state.SSHPolicy(node)
 	if err != nil {
-		// SSH policy is optional for a node to function. Rather than fail the
-		// whole map (leaving the node unable to connect), log and continue
-		// without it; the node still receives a usable netmap.
-		log.Warn().Caller().
+		// Don't fail the whole map over SSH, but fail closed: a nil
+		// SSHPolicy would leave the client's previous rules in force.
+		log.Error().Caller().
 			Err(err).
 			Uint64(zf.NodeID, node.ID().Uint64()).
 			Str(zf.NodeHostname, node.Hostname()).
-			Msg("building map response: skipping SSH policy for node; node will receive a map without SSH rules")
+			Msg("building map response: compiling SSH policy failed; sending empty SSH policy")
 
-		return b
+		sshPolicy = &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{}}
 	}
 
 	b.resp.SSHPolicy = sshPolicy
@@ -280,7 +278,7 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// in the viewer's netmap. The CapMap merge into tn.CapMap is
 		// overwritten by the PeerCapMap call below; only the address
 		// filtering side-effect inside TailNode survives.
-		tn, err := peer.TailNode(b.capVer, func(_ types.NodeID) []netip.Prefix {
+		tn, err := peer.TailNode(peer.CapVer(), func(_ types.NodeID) []netip.Prefix {
 			return b.mapper.state.RoutesForPeerWithRegionalPrimaries(
 				node,
 				peer,
@@ -294,12 +292,18 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 			// every node that can see it. Drop the offending peer, log it
 			// with the identity an operator needs to fix it, and keep
 			// building from the remaining valid peers.
+			fix := fmt.Sprintf("headscale nodes rename %d <name>", peer.ID())
+			if errors.Is(err, types.ErrExpiryOutOfRange) {
+				fix = fmt.Sprintf("headscale nodes expire --identifier %d", peer.ID())
+			}
+
 			log.Warn().Caller().
 				Err(err).
 				Uint64(zf.NodeID, peer.ID().Uint64()).
 				Str(zf.NodeHostname, peer.Hostname()).
 				Uint64("map.viewer.node.id", b.nodeID.Uint64()).
-				Msgf("dropping peer %d from map response: invalid node data; fix with `headscale nodes rename %d <name>`", peer.ID(), peer.ID())
+				Msgf("dropping peer %d from map response: invalid node data; "+
+					"fix with `%s`", peer.ID(), fix)
 
 			continue
 		}
@@ -341,9 +345,21 @@ func (b *MapResponseBuilder) WithPingRequest(pr *tailcfg.PingRequest) *MapRespon
 	return b
 }
 
-// WithPeerChangedPatch adds peer change patches.
+// WithPeerChangedPatch adds peer change patches. A patch whose key expiry
+// cannot be encoded is left out, as [MapResponseBuilder.buildTailPeers] leaves
+// out its peer, so it cannot fail the whole response.
 func (b *MapResponseBuilder) WithPeerChangedPatch(changes []*tailcfg.PeerChange) *MapResponseBuilder {
-	b.resp.PeersChangedPatch = changes
+	for _, pc := range changes {
+		if pc.KeyExpiry != nil {
+			_, err := types.ValidateExpiry(*pc.KeyExpiry)
+			if err != nil {
+				continue
+			}
+		}
+
+		b.resp.PeersChangedPatch = append(b.resp.PeersChangedPatch, pc)
+	}
+
 	return b
 }
 
@@ -365,6 +381,8 @@ func (b *MapResponseBuilder) Build() (*tailcfg.MapResponse, error) {
 		return nil, multierr.New(b.errs...)
 	}
 
+	// Dumps show the generated response; an unchanged SSHPolicy is
+	// dropped later, per connection, before it reaches the wire.
 	if debugDumpMapResponsePath != "" {
 		writeDebugMapResponse(b.resp, b.debugType, b.nodeID)
 	}

@@ -27,7 +27,7 @@ func TestRegionalPrimaryRoutes(t *testing.T) {
 				netip.MustParseAddr("8.8.8.8"):       "DE",
 				netip.MustParseAddr("1.1.1.1"):       "SG",
 			},
-			map[int]*tailcfg.DERPRegion{
+			map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 				1: regionalTestDERPRegion(1, "8.8.8.8"),
 				2: regionalTestDERPRegion(2, "1.1.1.1"),
 			},
@@ -53,7 +53,7 @@ func TestRegionalPrimaryRoutes(t *testing.T) {
 				netip.MustParseAddr("8.8.8.8"):       "DE",
 				netip.MustParseAddr("8.8.4.4"):       "DE",
 			},
-			map[int]*tailcfg.DERPRegion{
+			map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 				1: regionalTestDERPRegion(1, "8.8.8.8"),
 				2: regionalTestDERPRegion(2, "8.8.4.4"),
 			},
@@ -80,7 +80,7 @@ func TestRegionalPrimaryRoutes(t *testing.T) {
 				netip.MustParseAddr("8.8.8.8"):       "DE",
 				netip.MustParseAddr("1.1.1.1"):       "US",
 			},
-			map[int]*tailcfg.DERPRegion{
+			map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 				1: regionalTestDERPRegion(1, "8.8.8.8"),
 				2: regionalTestDERPRegion(2, "1.1.1.1"),
 			},
@@ -106,13 +106,13 @@ func TestRegionalPrimaryRoutes(t *testing.T) {
 type regionalTestNode struct {
 	id        types.NodeID
 	countryIP string
-	derp      int
+	derp      tailcfg.DERPRegionID
 }
 
 func regionalRuntimeFixture(
 	t *testing.T,
 	countries map[netip.Addr]string,
-	derpRegions map[int]*tailcfg.DERPRegion,
+	derpRegions map[tailcfg.DERPRegionID]*tailcfg.DERPRegion,
 	routers []regionalTestNode,
 	viewerEndpoints []netip.AddrPort,
 ) (*State, types.NodeView) {
@@ -140,7 +140,7 @@ func regionalRuntimeFixture(
 			GivenName:      "router-" + candidate.id.String(),
 			Endpoints:      []netip.AddrPort{netip.AddrPortFrom(ip, 41641)},
 			IsOnline:       new(true),
-			Hostinfo:       &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{route}, NetInfo: &tailcfg.NetInfo{PreferredDERP: candidate.derp}},
+			Hostinfo:       &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{route}, NetInfo: &tailcfg.NetInfo{PreferredDERP: tailcfg.DERPRegionID(candidate.derp)}},
 			ApprovedRoutes: []netip.Prefix{route},
 		})
 	}
@@ -164,7 +164,7 @@ func regionalRuntimeFixture(
 	return state, nodeView
 }
 
-func regionalTestDERPRegion(id int, ip string) *tailcfg.DERPRegion {
+func regionalTestDERPRegion(id tailcfg.DERPRegionID, ip string) *tailcfg.DERPRegion {
 	return &tailcfg.DERPRegion{
 		RegionID: id,
 		Nodes:    []*tailcfg.DERPNode{{Name: "derp", RegionID: id, IPv4: ip}},

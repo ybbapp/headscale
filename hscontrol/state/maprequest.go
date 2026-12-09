@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/views"
 )
 
 // mapRequestDelta carries the classified facts extracted from one MapRequest
@@ -36,6 +37,15 @@ type mapRequestDelta struct {
 	// changed (see [peerHostinfo]). Only that forces a whole-node resend.
 	peerHostinfoChanged bool
 
+	// capVerChanged reports whether the client's capability version
+	// changed. Peers read it as [tailcfg.Node.Cap], so it forces a
+	// whole-node resend.
+	capVerChanged bool
+
+	// dnsMetadataChanged reports whether a Hostinfo field feeding the
+	// node's NextDNS device metadata (Hostname, OS) changed.
+	dnsMetadataChanged bool
+
 	// routesChanged reports whether announced routes (RoutableIPs)
 	// changed. Routes are policy and election inputs, so they are tracked
 	// on their own.
@@ -46,7 +56,7 @@ type mapRequestDelta struct {
 	// clearing DERP to zero cannot be sent as a patch and forces a
 	// whole-peer update.
 	derpChanged      bool
-	oldDERP, newDERP int
+	oldDERP, newDERP tailcfg.DERPRegionID
 
 	// endpointBroadcast reports whether the endpoint delta is worth fanning
 	// out (i.e., a newly-added useful non-STUN endpoint). Storage still
@@ -68,10 +78,11 @@ type mapRequestDelta struct {
 func (d mapRequestDelta) MarshalZerologObject(e *zerolog.Event) {
 	e.Bool("hostinfo.changed", d.hostinfoChanged).
 		Bool("hostinfo.peer_changed", d.peerHostinfoChanged).
+		Bool("capver.changed", d.capVerChanged).
 		Bool("routes.changed", d.routesChanged).
 		Bool("derp.changed", d.derpChanged).
-		Int("derp.old", d.oldDERP).
-		Int("derp.new", d.newDERP).
+		Int("derp.old", int(d.oldDERP)).
+		Int("derp.new", int(d.newDERP)).
 		Bool("endpoint.broadcast", d.endpointBroadcast).
 		Bool("key.changed", d.keyChanged).
 		Bool("disco_key.changed", d.discoKeyChanged).
@@ -95,7 +106,7 @@ func netInfoFromMapRequest(
 		log.Debug().
 			Caller().
 			Uint64(zf.NodeID, nodeID.Uint64()).
-			Int(zf.DERP, currentHostinfo.NetInfo.PreferredDERP).
+			Int64(zf.DERP, currentHostinfo.NetInfo.PreferredDERP.Int64()).
 			Msg("using NetInfo from previous Hostinfo in MapRequest")
 
 		return currentHostinfo.NetInfo
@@ -120,7 +131,7 @@ func netInfoFromMapRequest(
 
 // hostinfoDERP returns the PreferredDERP value from a Hostinfo, or 0 when
 // either pointer is nil. 0 is the wire "unchanged" sentinel.
-func hostinfoDERP(hi *tailcfg.Hostinfo) int {
+func hostinfoDERP(hi *tailcfg.Hostinfo) tailcfg.DERPRegionID {
 	if hi == nil || hi.NetInfo == nil {
 		return 0
 	}
@@ -150,30 +161,56 @@ func hostinfoEqual(oldHI, newHI *tailcfg.Hostinfo) bool {
 	return oldCopy.Equal(&newCopy)
 }
 
-// peerHostinfo keeps the Hostinfo fields another node's client reads from
-// a peer: what tailscale status shows, PeerAPI services, SSH known hosts,
-// exit-node location, app-connector eligibility, and the routes this server
-// feeds into policy. Everything else is stored but never fanned out, and a
-// peer's NetInfo is never read at all.
-func peerHostinfo(hi *tailcfg.Hostinfo) *tailcfg.Hostinfo {
-	if hi == nil {
-		return nil
+// peerHostinfoEqual reports whether a and b agree on the Hostinfo fields
+// another node's client reads from a peer: what tailscale status shows, PeerAPI
+// services, SSH known hosts, exit-node location, app-connector eligibility, and
+// the routes this server feeds into policy. Everything else is stored but never
+// fanned out, and a peer's NetInfo is never read at all.
+func peerHostinfoEqual(a, b tailcfg.HostinfoView) bool {
+	if !a.Valid() || !b.Valid() {
+		return a.Valid() == b.Valid()
 	}
 
-	return &tailcfg.Hostinfo{
-		Hostname:     hi.Hostname,
-		OS:           hi.OS,
-		Services:     hi.Services,
-		SSH_HostKeys: hi.SSH_HostKeys,
-		Location:     hi.Location,
-		AppConnector: hi.AppConnector,
-		RoutableIPs:  hi.RoutableIPs,
-	}
+	return a.Hostname() == b.Hostname() &&
+		a.OS() == b.OS() &&
+		servicesEqual(a.Services(), b.Services()) &&
+		views.SliceEqual(a.SSH_HostKeys(), b.SSH_HostKeys()) &&
+		locationEqual(a.Location(), b.Location()) &&
+		a.AppConnector() == b.AppConnector() &&
+		views.SliceEqual(a.RoutableIPs(), b.RoutableIPs())
 }
 
-// peerHostinfoEqual reports whether the fields peers read are unchanged.
-func peerHostinfoEqual(oldHI, newHI *tailcfg.Hostinfo) bool {
-	return peerHostinfo(oldHI).Equal(peerHostinfo(newHI))
+// servicesEqual compares field by field, as [tailcfg.Service] is
+// incomparable.
+func servicesEqual(a, b views.Slice[tailcfg.Service]) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+
+	for i := range a.Len() {
+		x, y := a.At(i), b.At(i)
+		if x.Proto != y.Proto || x.Port != y.Port || x.Description != y.Description {
+			return false
+		}
+	}
+
+	return true
+}
+
+// locationEqual compares field by field, as [tailcfg.LocationView] has no
+// Equal.
+func locationEqual(a, b tailcfg.LocationView) bool {
+	if !a.Valid() || !b.Valid() {
+		return a.Valid() == b.Valid()
+	}
+
+	return a.Country() == b.Country() &&
+		a.CountryCode() == b.CountryCode() &&
+		a.City() == b.City() &&
+		a.CityCode() == b.CityCode() &&
+		a.Latitude() == b.Latitude() &&
+		a.Longitude() == b.Longitude() &&
+		a.Priority() == b.Priority()
 }
 
 // netInfoEqualIgnoringDERP compares two NetInfo values via

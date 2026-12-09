@@ -2,6 +2,7 @@ package state
 
 import (
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,7 +114,7 @@ func TestNetInfoPreservationInRegistrationFlow(t *testing.T) {
 		// CORRECT: Using the existing node's hostinfo (has NetInfo)
 		correctResult := netInfoFromMapRequest(nodeID, existingNodeHostinfo, newRegistrationHostinfo)
 		assert.NotNil(t, correctResult, "Fix: Should preserve NetInfo when using correct hostinfo reference")
-		assert.Equal(t, 5, correctResult.PreferredDERP, "Should preserve the DERP region from existing node")
+		assert.Equal(t, tailcfg.DERPRegionID(5), correctResult.PreferredDERP, "Should preserve the DERP region from existing node")
 	})
 
 	t.Run("new_node_creation_for_different_user_should_preserve_netinfo", func(t *testing.T) {
@@ -139,7 +140,7 @@ func TestNetInfoPreservationInRegistrationFlow(t *testing.T) {
 		// When creating a new node for user2, we should preserve NetInfo from user1's node
 		result := netInfoFromMapRequest(types.NodeID(2), existingNodeUser1Hostinfo, newNodeUser2Hostinfo)
 		assert.NotNil(t, result, "New node for user2 should preserve NetInfo from user1's node")
-		assert.Equal(t, 7, result.PreferredDERP, "Should preserve DERP region from existing node")
+		assert.Equal(t, tailcfg.DERPRegionID(7), result.PreferredDERP, "Should preserve DERP region from existing node")
 	})
 }
 
@@ -219,6 +220,7 @@ func TestNoOpMapRequestEmitsNoPeerChange(t *testing.T) {
 
 	req := func() tailcfg.MapRequest {
 		return tailcfg.MapRequest{
+			Version:  tailcfg.CurrentCapabilityVersion,
 			NodeKey:  stored.NodeKey,
 			DiscoKey: stored.DiscoKey,
 			Hostinfo: &tailcfg.Hostinfo{
@@ -244,6 +246,14 @@ func TestNoOpMapRequestEmitsNoPeerChange(t *testing.T) {
 
 	require.True(t, mustLastSeen(t, s, nodeID).After(beforeSeen),
 		"no-op request must still stamp LastSeen in the NodeStore")
+
+	// Peers read the version as Cap, so a client upgrade resends the node.
+	upgraded := req()
+	upgraded.Version++
+
+	c, err = s.UpdateNodeFromMapRequest(nodeID, upgraded)
+	require.NoError(t, err)
+	require.Equal(t, change.NodeAdded(nodeID), c, "a new capability version must reach peers")
 }
 
 // TestSTUNOnlyEndpointUpdateEmitsNoPeerChange ensures endpoint churn that
@@ -375,7 +385,7 @@ func TestMapRequestDERPLatencyJitterEmitsNoPeerChange(t *testing.T) {
 
 	after, ok := s.GetNodeByID(nodeID)
 	require.True(t, ok)
-	require.Equal(t, 1, after.Hostinfo().NetInfo().PreferredDERP(),
+	require.Equal(t, tailcfg.DERPRegionID(1), after.Hostinfo().NetInfo().PreferredDERP(),
 		"the DERP region must survive a latency-only request")
 }
 
@@ -458,7 +468,7 @@ func TestMapRequestOmittedNetInfoIsNoChange(t *testing.T) {
 
 	after, ok := s.GetNodeByID(nodeID)
 	require.True(t, ok)
-	require.Equal(t, int(1), hostinfoDERP(after.AsStruct().Hostinfo),
+	require.Equal(t, tailcfg.DERPRegionID(1), hostinfoDERP(after.AsStruct().Hostinfo),
 		"stored NetInfo must survive a request that omits it")
 	require.Equal(t, map[int]float64{1: 0.025}, s.regionalRTTFor(nodeID),
 		"omitted NetInfo must not replace the runtime RTT with stale persisted data")
@@ -513,7 +523,7 @@ func TestMapRequestDERPClearToZeroIsStoredAndBroadcast(t *testing.T) {
 
 	after, ok := s.GetNodeByID(nodeID)
 	require.True(t, ok)
-	require.Equal(t, int(0), hostinfoDERP(after.AsStruct().Hostinfo),
+	require.Equal(t, tailcfg.DERPRegionID(0), hostinfoDERP(after.AsStruct().Hostinfo),
 		"clearing PreferredDERP must be stored")
 
 	require.Contains(t, c.PeersChanged, nodeID,
@@ -535,7 +545,7 @@ func TestMapRequestDERPOnlyChangeKeepsGivenName(t *testing.T) {
 
 	stored := nv.AsStruct()
 
-	req := func(derp int) tailcfg.MapRequest {
+	req := func(derp tailcfg.DERPRegionID) tailcfg.MapRequest {
 		return tailcfg.MapRequest{
 			NodeKey:  stored.NodeKey,
 			DiscoKey: stored.DiscoKey,
@@ -568,7 +578,7 @@ func TestConcurrentMapRequestDERPUsesPersistedState(t *testing.T) {
 	for _, rotateKey := range []bool{false, true} {
 		for _, tt := range []struct {
 			name                string
-			firstDERP, lastDERP int
+			firstDERP, lastDERP tailcfg.DERPRegionID
 		}{
 			{name: "newer region", firstDERP: 2, lastDERP: 3},
 			{name: "newer clear", firstDERP: 2, lastDERP: 0},
@@ -622,7 +632,7 @@ func TestConcurrentMapRequestDERPUsesPersistedState(t *testing.T) {
 
 				results := make(chan result, 2)
 
-				for _, derp := range []int{tt.firstDERP, tt.lastDERP} {
+				for _, derp := range []tailcfg.DERPRegionID{tt.firstDERP, tt.lastDERP} {
 					request := req
 					request.Hostinfo = req.Hostinfo.Clone()
 					request.Hostinfo.NetInfo.PreferredDERP = derp
@@ -880,12 +890,60 @@ func TestPeerHostinfoEqual(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			changed := base()
 			tt.mutate(changed)
-			require.Equal(t, tt.want, peerHostinfoEqual(base(), changed))
+			require.Equal(t, tt.want, peerHostinfoEqual(base().View(), changed.View()))
 		})
 	}
 
-	require.True(t, peerHostinfoEqual(nil, nil))
-	require.False(t, peerHostinfoEqual(nil, base()))
+	require.True(t, peerHostinfoEqual(tailcfg.HostinfoView{}, tailcfg.HostinfoView{}))
+	require.False(t, peerHostinfoEqual(tailcfg.HostinfoView{}, base().View()))
+}
+
+// TestPeerHostinfoEqualSeesEveryField fails when tailscale adds a field to
+// [tailcfg.Service] or [tailcfg.Location] that servicesEqual or locationEqual
+// does not compare.
+func TestPeerHostinfoEqualSeesEveryField(t *testing.T) {
+	set := func(t *testing.T, f reflect.Value) {
+		t.Helper()
+
+		switch {
+		case f.Kind() == reflect.String:
+			f.SetString("x")
+		case f.CanInt():
+			f.SetInt(1)
+		case f.CanUint():
+			f.SetUint(1)
+		case f.CanFloat():
+			f.SetFloat(1)
+		default:
+			t.Fatalf("field kind %s not handled; compare it", f.Kind())
+		}
+	}
+
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[tailcfg.Service]()) {
+		if !field.IsExported() {
+			continue
+		}
+
+		t.Run("Service."+field.Name, func(t *testing.T) {
+			var svc tailcfg.Service
+			set(t, reflect.ValueOf(&svc).Elem().FieldByIndex(field.Index))
+
+			a := &tailcfg.Hostinfo{Services: []tailcfg.Service{{}}}
+			b := &tailcfg.Hostinfo{Services: []tailcfg.Service{svc}}
+			assert.False(t, peerHostinfoEqual(a.View(), b.View()))
+		})
+	}
+
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[tailcfg.Location]()) {
+		t.Run("Location."+field.Name, func(t *testing.T) {
+			var loc tailcfg.Location
+			set(t, reflect.ValueOf(&loc).Elem().FieldByIndex(field.Index))
+
+			a := &tailcfg.Hostinfo{Location: &tailcfg.Location{}}
+			b := &tailcfg.Hostinfo{Location: &loc}
+			assert.False(t, peerHostinfoEqual(a.View(), b.View()))
+		})
+	}
 }
 
 func TestNetInfoEqualIgnoringDERP(t *testing.T) {
@@ -913,10 +971,10 @@ func TestNetInfoEqualIgnoringDERP(t *testing.T) {
 }
 
 func TestHostinfoDERP(t *testing.T) {
-	require.Equal(t, int(0), hostinfoDERP(nil))
-	require.Equal(t, int(0), hostinfoDERP(&tailcfg.Hostinfo{}))
-	require.Equal(t, int(0), hostinfoDERP(&tailcfg.Hostinfo{NetInfo: &tailcfg.NetInfo{}}))
-	require.Equal(t, int(5), hostinfoDERP(&tailcfg.Hostinfo{NetInfo: &tailcfg.NetInfo{PreferredDERP: 5}}))
+	require.Equal(t, tailcfg.DERPRegionID(0), hostinfoDERP(nil))
+	require.Equal(t, tailcfg.DERPRegionID(0), hostinfoDERP(&tailcfg.Hostinfo{}))
+	require.Equal(t, tailcfg.DERPRegionID(0), hostinfoDERP(&tailcfg.Hostinfo{NetInfo: &tailcfg.NetInfo{}}))
+	require.Equal(t, tailcfg.DERPRegionID(5), hostinfoDERP(&tailcfg.Hostinfo{NetInfo: &tailcfg.NetInfo{PreferredDERP: 5}}))
 }
 
 func TestBuildMapRequestChangeResponse(t *testing.T) {
@@ -930,13 +988,13 @@ func TestBuildMapRequestChangeResponse(t *testing.T) {
 	tests := []struct {
 		name     string
 		delta    mapRequestDelta
-		nodeDERP int
+		nodeDERP tailcfg.DERPRegionID
 
 		wantEmpty     bool
 		wantWholePeer bool
 		wantKeys      bool
 		wantEndpoints bool
-		wantDERP      int
+		wantDERP      tailcfg.DERPRegionID
 	}{
 		{
 			name:  "nothing peer visible",

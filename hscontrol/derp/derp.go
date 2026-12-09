@@ -81,9 +81,9 @@ func mergeDERPMaps(derpMaps []*tailcfg.DERPMap) *tailcfg.DERPMap {
 	result := tailcfg.DERPMap{
 		OmitDefaultRegions: false,
 		HomeParams: &tailcfg.DERPHomeParams{
-			RegionScore: map[int]float64{},
+			RegionScore: map[tailcfg.DERPRegionID]float64{},
 		},
-		Regions: map[int]*tailcfg.DERPRegion{},
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
 	}
 
 	for _, derpMap := range derpMaps {
@@ -154,7 +154,7 @@ func shuffleDERPMap(dm *tailcfg.DERPMap) {
 	// Collect region IDs and sort them to ensure deterministic iteration order.
 	// Map iteration order is non-deterministic in Go, which would cause the
 	// shuffle to be non-deterministic even with a fixed seed.
-	ids := make([]int, 0, len(dm.Regions))
+	ids := make([]tailcfg.DERPRegionID, 0, len(dm.Regions))
 	for id := range dm.Regions {
 		ids = append(ids, id)
 	}
