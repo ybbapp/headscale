@@ -4,11 +4,11 @@ name: Release
 on:
   push:
     tags:
-      - "*" # triggers only if push new tag version
+      - "region/v*.*.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to build
+        description: Existing stable tag (region/vX.Y.Z)
         required: true
         type: string
 
@@ -24,7 +24,15 @@ jobs:
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Verify the release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^region/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git describe --tags --exact-match --match "$RELEASE_TAG")" = "$RELEASE_TAG"
 
       - name: Login to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -40,10 +48,33 @@ jobs:
             '**/flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Run goreleaser
-        run: |
-          test "$(git describe --tags --exact-match)" = "$RELEASE_TAG"
-          nix develop --command -- goreleaser release --clean
+      - name: Build packages and publish GHCR images
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # GoReleaser OSS requires SemVer. This alias only exists on the
+          # disposable runner, where the upstream tag may already exist.
+          export GORELEASER_CURRENT_TAG="${RELEASE_TAG#region/}"
+          git tag --force "$GORELEASER_CURRENT_TAG" HEAD
+          nix develop --command -- goreleaser release --clean
+
+      - name: Publish assets on the existing region tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Binary paths share a basename. Stage each under its archive name.
+          assets=$(mktemp -d)
+          jq -r '.[] | select((.type == "Binary" and (.name | startswith("headscale_"))) or
+            .type == "Linux Package" or .type == "Source" or .type == "Checksum") |
+            [.path, .name] | @tsv' dist/artifacts.json |
+          while IFS=$'\t' read -r path name; do
+            cp "$path" "$assets/$name"
+          done
+          (cd "$assets" && sha256sum --check checksums.txt)
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+            --title "$RELEASE_TAG" --notes '## Upgrade
+
+          Please follow the steps outlined in the [upgrade guide](https://headscale.net/stable/setup/upgrade/) to update your existing Headscale installation.' \
+            "$assets"/*
