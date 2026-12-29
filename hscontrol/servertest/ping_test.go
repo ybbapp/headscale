@@ -3,6 +3,7 @@ package servertest_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -243,14 +244,10 @@ func TestPingResponseHandlerRejectsNonHEAD(t *testing.T) {
 			req, err := http.NewRequestWithContext(ctx, method, h.Server.URL+"/machine/ping-response?id=x", nil)
 			require.NoError(t, err)
 
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				// chi may refuse the method entirely; that's equivalent to 405.
-				return
-			}
-			defer resp.Body.Close()
-
-			assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+			// The server listens on memnet, not the host's TCP port 443.
+			resp := httptest.NewRecorder()
+			h.Server.App.HTTPHandler().ServeHTTP(resp, req)
+			assert.Equal(t, http.StatusMethodNotAllowed, resp.Code)
 		})
 	}
 }
