@@ -2,13 +2,13 @@
 
 ## Objective
 
-Implement P0 Regional Routing for overlapping subnet routes on the `v0.29.4-region` branch. A client should use a router in its own region while that region has a healthy eligible router; cross-region fallback is for local-region unavailability. P1 Recommended Exit Node is out of scope.
+Implement P0 Regional Routing for overlapping subnet routes. A client should use a router in its own region while that region has a healthy eligible router; cross-region fallback is for local-region unavailability. P1 Recommended Exit Node is out of scope.
 
 The routing feature is active by default for overlapping approved subnet prefixes. The default region signal is DERP RTT. Enabling GeoIP automatically changes client-region selection to GeoIP affinity. In RTT mode, use client-to-DERP-region latency as a region proxy; Tailscale does not report client-to-subnet-router RTT.
 
 ## Status
 
-P0 implementation is present in the working tree. P1 Recommended Exit Node remains out of scope. Targeted GeoIP, configuration, state-selection, MapRequest RTT, and mapper tests pass. No release tag has been created and no beta host has been deployed; the user will perform real-device acceptance.
+P0 Regional Routing is maintained on the `0.29.x` line following the `v0.29.4-region` beta. P1 Recommended Exit Node remains out of scope.
 
 ## Configuration and Defaults
 

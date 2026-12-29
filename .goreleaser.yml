@@ -104,9 +104,11 @@ kos:
     bare: true
     base_image: gcr.io/distroless/base-debian13
     labels:
-      org.opencontainers.image.source: https://github.com/juanfont/headscale
+      org.opencontainers.image.source: https://github.com/ybbapp/headscale
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
     annotations:
-      org.opencontainers.image.source: https://github.com/juanfont/headscale
+      org.opencontainers.image.source: https://github.com/ybbapp/headscale
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
     build: headscale
     main: ./cmd/headscale
     env:
@@ -136,9 +138,11 @@ kos:
     bare: true
     base_image: gcr.io/distroless/base-debian13:debug
     labels:
-      org.opencontainers.image.source: https://github.com/juanfont/headscale
+      org.opencontainers.image.source: https://github.com/ybbapp/headscale
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
     annotations:
-      org.opencontainers.image.source: https://github.com/juanfont/headscale
+      org.opencontainers.image.source: https://github.com/ybbapp/headscale
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
     build: headscale
     main: ./cmd/headscale
     env:
