@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - main
-      - codex/dev
+      - sync/main
   pull_request:
   workflow_dispatch:
 
